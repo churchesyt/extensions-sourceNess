@@ -2,25 +2,30 @@ package eu.kanade.tachiyomi.extension.es.aedex
 
 import android.util.Base64
 import android.util.LruCache
-import androidx.preference.EditTextPreference
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.multisrc.catharsis.Catharsis
 import eu.kanade.tachiyomi.multisrc.catharsis.ChapterDto
+import eu.kanade.tachiyomi.multisrc.catharsis.MangaChaptersDto
 import eu.kanade.tachiyomi.multisrc.catharsis.MangaDto
 import eu.kanade.tachiyomi.multisrc.catharsis.ReaderPassDto
 import eu.kanade.tachiyomi.multisrc.catharsis.ReaderPassRequest
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
+import eu.kanade.tachiyomi.source.model.SManga
 import keiyoushi.annotation.Source
 import keiyoushi.lib.webviewpatch.ensureRequestedWithStripped
 import keiyoushi.network.Fetch
 import keiyoushi.network.fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
+import keiyoushi.network.rateLimit
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.applicationContext
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.attrOrNull
+import keiyoushi.utils.extractNextJs
+import keiyoushi.utils.getStringOrNull
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonRequestBody
 import keiyoushi.utils.tryParse
@@ -30,7 +35,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import okhttp3.CacheControl
 import okhttp3.FormBody
+import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
@@ -38,6 +47,7 @@ import okhttp3.Request
 import org.jsoup.nodes.Document
 import java.io.IOException
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 @Source
@@ -65,15 +75,7 @@ abstract class Aedex :
         }
     }
 
-    // Logging in happens on the site's own page (Mihon's "Abrir en WebView"), so settings only explain how
-    override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        EditTextPreference(screen.context).apply {
-            key = "pref_account"
-            title = "Cuenta de Aedex"
-            summary = loginGuide()
-            setOnPreferenceClickListener { true }
-        }.also(screen::addPreference)
-    }
+    override fun setupPreferenceScreen(screen: PreferenceScreen) = setupAccountPreferences(screen)
 
     public override val apiUrl get() = "$baseUrl/api/backend"
 
@@ -86,12 +88,58 @@ abstract class Aedex :
 
     override fun mangaKey(manga: MangaDto) = manga.slug
 
-    override fun OkHttpClient.Builder.addReaderInterceptors(): OkHttpClient.Builder = addInterceptor(bearerInterceptor).addInterceptor(ImageInterceptor(::renewSession))
+    override fun OkHttpClient.Builder.addReaderInterceptors(): OkHttpClient.Builder = cookieJar(accountCookieJar(network.client.cookieJar))
+        .addInterceptor(bearerInterceptor)
+        .addInterceptor(ImageInterceptor(::renewSession))
 
     override fun getChapterUrl(chapter: SChapter) = "$baseUrl/$mangaPath/${chapter.url}"
 
     // fecha_publicacion has no offset; the site shows date_created
     override fun chapterDate(chapter: ChapterDto) = Instant.tryParse(chapter.dateCreated)
+
+    // Keep the public catalog request independent of Mihon's user-agent interceptor and WebView session.
+    private val catalogClient by lazy {
+        OkHttpClient.Builder()
+            .rateLimit(3, 1.seconds)
+            .build()
+    }
+
+    override suspend fun fetchMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate {
+        // The backend and WebView can return decoys even when the desktop series page has the full list.
+        val catalogHeaders = Headers.Builder()
+            .set("User-Agent", CATALOG_USER_AGENT)
+            .set("Accept", "text/html")
+            .build()
+        val url = getMangaUrl(manga).toHttpUrl()
+        val series = catalogClient.get(url, catalogHeaders, CacheControl.FORCE_NETWORK).extractNextJs<JsonObject> { element ->
+            val info = (element as? JsonObject)?.get("info") as? JsonObject ?: return@extractNextJs false
+            info["capitulos"] is JsonArray && info.getStringOrNull("slug") == manga.url
+        } ?: throw IOException("Aedex no devolvió los datos de la obra.")
+        val info = series.getValue("info") as JsonObject
+        val dto = info.parseAs<MangaDto>()
+        val details = dto.toSManga(manga.url, baseUrl).apply {
+            info.getStringOrNull("portada_url")?.takeIf { it.startsWith("/assets/") }?.let {
+                thumbnail_url = url.resolve(it)?.toString()
+            }
+        }
+        val published = info.parseAs<MangaChaptersDto>().capitulos
+            .filter { it.estado == null || it.estado == "publicado" }
+            .sortedWith(compareByDescending<ChapterDto> { it.temporada }.thenByDescending { it.numero })
+            .map { it.toSChapter(manga.url, dto.scanlator, chapterDate(it)) }
+        val valid = published.filterNot(::isDecoyChapter)
+        if (published.isNotEmpty() && valid.isEmpty()) throw IOException(DECOY_CHAPTER_MESSAGE)
+        return SMangaUpdate(details, valid)
+    }
+
+    private fun isDecoyChapter(chapter: SChapter): Boolean {
+        val number = chapter.url.substringAfterLast('/').toIntOrNull() ?: return false
+        return number in DECOY_CHAPTER_NUMBERS
+    }
 
     // Signs the site's reader calls; its keys come with the chapter page
     @Volatile
@@ -193,6 +241,7 @@ abstract class Aedex :
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
+        if (isDecoyChapter(chapter)) throw IOException(DECOY_CHAPTER_MESSAGE)
         val session = readerSession(openReader(chapter))
         sessions.put(chapter.url, session)
         return List(session.pageCount) { index ->
@@ -235,6 +284,11 @@ abstract class Aedex :
         .build()
 
     companion object {
+        private const val CATALOG_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+        // Aedex sends 2,000 placeholder chapters counting down from 9,999,999.
+        private val DECOY_CHAPTER_NUMBERS = 9_998_000..9_999_999
+        private const val DECOY_CHAPTER_MESSAGE = "Aedex devolvió capítulos falsos. Abre el enlace de la obra en un navegador externo."
         private const val PASS_COOKIE = "ax_rp"
         private const val MAX_ATTEMPTS = 3
         private val HEX_32_REGEX = Regex("^[0-9a-f]{32}$")
@@ -243,30 +297,7 @@ abstract class Aedex :
 }
 
 private const val RUNTIME_PACKAGE = "keiyoushi.runtime"
-private const val RUNTIME_URL = "https://keiyoushi.github.io/runtime"
 
 internal fun isRuntimeInstalled(): Boolean = runCatching { applicationContext.packageManager.getPackageInfo(RUNTIME_PACKAGE, 0) }.isSuccess
 
-/** Shown in the reader and in download errors, where a toast cuts long text: it only points to the settings guide. */
-internal fun loginRequiredMessage(): String = "Máx. 3 capítulos. Ve a Ajustes de Aedex > Cuenta de Aedex"
-
-/** Settings dialog: how to log in (and install the runtime first when it is missing). */
-// Fits Mihon's 10-line limit for a preference summary
-internal fun loginGuide(): String = buildString {
-    appendLine("Sin cuenta solo se pueden leer 3 capítulos.")
-    appendLine()
-    if (isRuntimeInstalled()) {
-        appendLine("Para iniciar sesión:")
-        appendLine("1. Abre cualquier obra de Aedex")
-        appendLine("2. Menú ⋮, Abrir en WebView")
-        appendLine("3. Inicia sesión en la página")
-        appendLine("4. Vuelve y lee: la extensión coge la sesión sola")
-        appendLine()
-        append("Para cambiar de cuenta, hazlo en esa misma página.")
-    } else {
-        appendLine("Para iniciar sesión hace falta el Keiyoushi Runtime:")
-        appendLine(RUNTIME_URL)
-        appendLine()
-        append("Instálalo, reinicia Mihon, abre una obra de Aedex, menú ⋮, Abrir en WebView e inicia sesión.")
-    }
-}
+internal fun loginRequiredMessage(): String = "Importa una cookie de sesión vigente en Ajustes de Aedex."
