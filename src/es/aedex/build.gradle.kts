@@ -7,7 +7,7 @@ plugins {
 keiyoushi {
     name = "Aedex"
     pkgName = "es.templescanesp"
-    versionCode = 86
+    versionCode = 92
     contentWarning = ContentWarning.NSFW
     libVersion = "1.6"
     theme = "catharsis"
@@ -23,5 +23,6 @@ keiyoushi {
 }
 
 dependencies {
+    implementation(project(":lib:imagedecoder"))
     implementation(project(":lib:webviewpatch"))
 }

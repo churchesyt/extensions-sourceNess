@@ -1,7 +1,57 @@
 package eu.kanade.tachiyomi.extension.es.aedex
 
+import eu.kanade.tachiyomi.multisrc.catharsis.ChapterDto
+import eu.kanade.tachiyomi.multisrc.catharsis.MangaChaptersDto
+import eu.kanade.tachiyomi.multisrc.catharsis.MangaDto
+import keiyoushi.utils.extractNextJsRsc
+import keiyoushi.utils.getStringOrNull
+import keiyoushi.utils.parseAs
+import keiyoushi.utils.stringOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import org.jsoup.nodes.Document
+import kotlin.io.encoding.Base64
+
+internal fun Document.seriesData(slug: String): SeriesDto? {
+    // Next.js can send a text record's length and contents in separate script tags.
+    val flight = buildString {
+        for (script in select("script:not([src])")) {
+            val payload = script.data().substringAfter("self.__next_f.push(", "").substringBeforeLast(')')
+            if (payload.startsWith("[1,")) append(payload.parseAs<JsonArray>()[1].stringOrNull.orEmpty())
+        }
+    }
+    return flight.extractNextJsRsc<SeriesDto> { element ->
+        val info = (element as? JsonObject)?.get("info") as? JsonObject ?: return@extractNextJsRsc false
+        info.getStringOrNull("slug") == slug
+    }
+}
+
+@Serializable
+class SeriesDto(
+    val info: JsonObject,
+    private val packedChapters: String? = null,
+) {
+    fun chapters(manga: MangaDto): List<ChapterDto> {
+        val packed = packedChapters ?: return info.parseAs<MangaChaptersDto>().capitulos
+        val bytes = Base64.decode(packed)
+
+        // The public series page seeds its XOR stream with the FNV-1a hash of the series identity.
+        var state = 0x811c9dc5.toInt()
+        for (character in "${manga.id}~${manga.slug}") {
+            state = (state xor character.code) * 0x01000193
+        }
+        if (state == 0) state = 0x9e3779b9.toInt()
+        for (index in bytes.indices) {
+            state = state xor (state shl 13)
+            state = state xor (state ushr 17)
+            state = state xor (state shl 5)
+            bytes[index] = (bytes[index].toInt() xor (state ushr 8)).toByte()
+        }
+        return bytes.decodeToString().parseAs<List<ChapterDto>>()
+    }
+}
 
 @Serializable
 class FreeReaderRequest(

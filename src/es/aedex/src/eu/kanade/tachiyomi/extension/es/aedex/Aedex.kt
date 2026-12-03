@@ -5,7 +5,6 @@ import android.util.LruCache
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.multisrc.catharsis.Catharsis
 import eu.kanade.tachiyomi.multisrc.catharsis.ChapterDto
-import eu.kanade.tachiyomi.multisrc.catharsis.MangaChaptersDto
 import eu.kanade.tachiyomi.multisrc.catharsis.MangaDto
 import eu.kanade.tachiyomi.multisrc.catharsis.ReaderPassDto
 import eu.kanade.tachiyomi.multisrc.catharsis.ReaderPassRequest
@@ -24,7 +23,6 @@ import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.applicationContext
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.attrOrNull
-import keiyoushi.utils.extractNextJs
 import keiyoushi.utils.getStringOrNull
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonRequestBody
@@ -35,8 +33,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
 import okhttp3.CacheControl
 import okhttp3.FormBody
 import okhttp3.Headers
@@ -89,6 +85,7 @@ abstract class Aedex :
     override fun mangaKey(manga: MangaDto) = manga.slug
 
     override fun OkHttpClient.Builder.addReaderInterceptors(): OkHttpClient.Builder = cookieJar(accountCookieJar(network.client.cookieJar))
+        .addInterceptor(CoverInterceptor { baseUrl.toHttpUrl().host })
         .addInterceptor(bearerInterceptor)
         .addInterceptor(ImageInterceptor(::renewSession))
 
@@ -116,18 +113,16 @@ abstract class Aedex :
             .set("Accept", "text/html")
             .build()
         val url = getMangaUrl(manga).toHttpUrl()
-        val series = catalogClient.get(url, catalogHeaders, CacheControl.FORCE_NETWORK).extractNextJs<JsonObject> { element ->
-            val info = (element as? JsonObject)?.get("info") as? JsonObject ?: return@extractNextJs false
-            info["capitulos"] is JsonArray && info.getStringOrNull("slug") == manga.url
-        } ?: throw IOException("Aedex no devolvió los datos de la obra.")
-        val info = series.getValue("info") as JsonObject
+        val document = catalogClient.get(url, catalogHeaders, CacheControl.FORCE_NETWORK).asJsoup()
+        val series = document.seriesData(manga.url) ?: throw IOException("Aedex no devolvió los datos de la obra.")
+        val info = series.info
         val dto = info.parseAs<MangaDto>()
         val details = dto.toSManga(manga.url, baseUrl).apply {
             info.getStringOrNull("portada_url")?.takeIf { it.startsWith("/assets/") }?.let {
                 thumbnail_url = url.resolve(it)?.toString()
             }
         }
-        val published = info.parseAs<MangaChaptersDto>().capitulos
+        val published = series.chapters(dto)
             .filter { it.estado == null || it.estado == "publicado" }
             .sortedWith(compareByDescending<ChapterDto> { it.temporada }.thenByDescending { it.numero })
             .map { it.toSChapter(manga.url, dto.scanlator, chapterDate(it)) }
