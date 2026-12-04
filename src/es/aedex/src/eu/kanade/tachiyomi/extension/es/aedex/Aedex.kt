@@ -37,6 +37,7 @@ import okhttp3.CacheControl
 import okhttp3.FormBody
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -64,7 +65,7 @@ abstract class Aedex :
     private val bearerInterceptor get() = Interceptor { chain ->
         val request = chain.request()
         val token = storedAccessToken()
-        if (token == null || request.url.host != baseUrl.toHttpUrl().host || request.header("Authorization") != null) {
+        if (token == null || !request.url.isSecureHost(baseUrl.toHttpUrl().host) || request.header("Authorization") != null) {
             chain.proceed(request)
         } else {
             chain.proceed(request.newBuilder().header("Authorization", "Bearer $token").build())
@@ -85,9 +86,11 @@ abstract class Aedex :
     override fun mangaKey(manga: MangaDto) = manga.slug
 
     override fun OkHttpClient.Builder.addReaderInterceptors(): OkHttpClient.Builder = cookieJar(accountCookieJar(network.client.cookieJar))
+        .followRedirects(false)
         .addInterceptor(CoverInterceptor { baseUrl.toHttpUrl().host })
         .addInterceptor(bearerInterceptor)
         .addInterceptor(ImageInterceptor(::renewSession))
+        .addInterceptor(safeRequests({ baseUrl.toHttpUrl().host }, reader = true))
 
     override fun getChapterUrl(chapter: SChapter) = "$baseUrl/$mangaPath/${chapter.url}"
 
@@ -97,6 +100,8 @@ abstract class Aedex :
     // Keep the public catalog request independent of Mihon's user-agent interceptor and WebView session.
     private val catalogClient by lazy {
         OkHttpClient.Builder()
+            .followRedirects(false)
+            .addInterceptor(safeRequests({ baseUrl.toHttpUrl().host }))
             .rateLimit(3, 1.seconds)
             .build()
     }
@@ -193,7 +198,7 @@ abstract class Aedex :
                                 // The pass is gone, or was given to another IP: solve a new one
                                 response.code == 403 && code == "READER_PASS_REQUIRED" && retry -> renewPass = true
                                 // The token may have expired: the session cookie can mint a fresh one
-                                code == "LOGIN_REQUIRED" && retry && !refreshedToken && refreshAccessToken() -> refreshedToken = true
+                                code == "LOGIN_REQUIRED" && retry && !refreshedToken && refreshAccountSession(force = true) -> refreshedToken = true
                                 code == "LOGIN_REQUIRED" -> throw IOException(loginRequiredMessage())
                                 else -> throw response.siteError(code)
                             }
@@ -222,18 +227,25 @@ abstract class Aedex :
     }
 
     private suspend fun openReader(chapter: SChapter): Document {
+        refreshAccountSession()
         val fetch = Fetch.XHR.from("${getChapterUrl(chapter)}?modo=gratis")
         val freeReader = FreeReader()
         val free = requestFreeReader(chapter, fetch, freeReader)
         // WebSockets stay on OkHttp: Cronet can't upgrade a connection
         val wsHeaders = headersBuilder().set("Origin", baseUrl).build()
-        val ready = freeReader.countdown(network.client, wsHeaders, free.wsUrl, free.wsTicket)
+        val ready = freeReader.countdown(socketClient, wsHeaders, free.wsUrl, free.wsTicket)
+        val destination = ready.redirectUrl?.toHttpUrlOrNull()?.takeIf {
+            it.isSecureHost(baseUrl.toHttpUrl().host) || it.isSecureHost(READER_FORM_HOST)
+        } ?: throw IOException("Aedex devolvió un destino de lectura no permitido.")
         return client.post(
-            ready.redirectUrl!!,
+            destination,
             Fetch.DOCUMENT.from(getChapterUrl(chapter)),
             FormBody.Builder().add("data", ready.redirectData!!).build(),
         ).asJsoup()
     }
+
+    private val socketClient by lazy { OkHttpClient.Builder().followRedirects(false).build() }
+    internal val accountRefreshLock = Mutex()
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         if (isDecoyChapter(chapter)) throw IOException(DECOY_CHAPTER_MESSAGE)

@@ -30,7 +30,15 @@ class FreeReader {
 
     suspend fun countdown(client: OkHttpClient, headers: Headers, wsUrl: String, ticket: String): FreeReaderFrameDto {
         // Like the site's client, only ws_url's host is kept
-        val url = Request.Builder().url(wsUrl).build().url.newBuilder()
+        val endpoint = try {
+            Request.Builder().url(wsUrl).build().url
+        } catch (_: IllegalArgumentException) {
+            throw IOException("Aedex devolvió un servidor de lectura no válido.")
+        }
+        if (!endpoint.isSecureHost(READER_SOCKET_HOST)) {
+            throw IOException("Aedex devolvió un servidor de lectura no permitido.")
+        }
+        val url = endpoint.newBuilder()
             .encodedPath("/ws/free-reader")
             .query(null)
             .addQueryParameter("ticket", ticket)

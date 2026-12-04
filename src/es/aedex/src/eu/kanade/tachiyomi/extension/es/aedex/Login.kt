@@ -14,15 +14,22 @@ import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.utils.getPreferences
 import keiyoushi.utils.parseAs
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerializationException
+import okhttp3.CacheControl
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import java.io.IOException
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.minutes
 
 private const val PREF_ACCESS_TOKEN = "pref_access_token"
 private const val PREF_EXTERNAL_ACCOUNT = "pref_external_account"
 private const val PREF_SESSION_COOKIES = "pref_session_cookies"
+private const val PREF_SESSION_CHECKED = "pref_session_checked"
 private const val SESSION_COOKIE = "__Secure-next-auth.session-token"
 private const val LOGIN_PATH = "auth/login"
 private const val SESSION_PATH = "api/auth/session"
@@ -37,11 +44,15 @@ internal fun Aedex.setupAccountPreferences(screen: PreferenceScreen) {
         summary = "Borra el token y la cookie importados."
         setEnabled(storedAccessToken() != null || getPreferences().contains(PREF_SESSION_COOKIES))
         setOnPreferenceClickListener {
-            getPreferences().edit()
-                .remove(PREF_ACCESS_TOKEN)
-                .remove(PREF_SESSION_COOKIES)
-                .putBoolean(PREF_EXTERNAL_ACCOUNT, true)
-                .apply()
+            val preferences = getPreferences()
+            synchronized(preferences) {
+                preferences.edit()
+                    .remove(PREF_ACCESS_TOKEN)
+                    .remove(PREF_SESSION_COOKIES)
+                    .remove(PREF_SESSION_CHECKED)
+                    .putBoolean(PREF_EXTERNAL_ACCOUNT, true)
+                    .apply()
+            }
             setEnabled(false)
             true
         }
@@ -123,11 +134,15 @@ internal fun Aedex.setupAccountPreferences(screen: PreferenceScreen) {
                 importCredential("Importar cookie de Aedex", "Cabecera Cookie", "No se encontró una cookie de sesión de Aedex válida.") { text ->
                     val cookies = parseSessionCookies(text)
                     if (cookies.isEmpty()) return@importCredential false
-                    getPreferences().edit()
-                        .putStringSet(PREF_SESSION_COOKIES, cookies.map { (name, value) -> "$name=$value" }.toSet())
-                        .putBoolean(PREF_EXTERNAL_ACCOUNT, true)
-                        .remove(PREF_ACCESS_TOKEN)
-                        .apply()
+                    val preferences = getPreferences()
+                    synchronized(preferences) {
+                        preferences.edit()
+                            .putStringSet(PREF_SESSION_COOKIES, cookies.map { (name, value) -> "$name=$value" }.toSet())
+                            .putBoolean(PREF_EXTERNAL_ACCOUNT, true)
+                            .remove(PREF_SESSION_CHECKED)
+                            .remove(PREF_ACCESS_TOKEN)
+                            .apply()
+                    }
                     true
                 }
                 true
@@ -157,8 +172,8 @@ private fun parseSessionCookies(header: String): List<Pair<String, String>> {
 }
 
 internal fun Aedex.accountCookieJar(delegate: CookieJar): CookieJar = object : CookieJar {
-    private fun usesImportedSession(url: HttpUrl) = url.isHttps &&
-        url.host == baseUrl.toHttpUrl().host && getPreferences().getBoolean(PREF_EXTERNAL_ACCOUNT, false)
+    private fun usesImportedSession(url: HttpUrl) = url.isSecureHost(baseUrl.toHttpUrl().host) &&
+        getPreferences().getBoolean(PREF_EXTERNAL_ACCOUNT, false)
 
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
         val cookies = delegate.loadForRequest(url)
@@ -198,7 +213,7 @@ private fun Aedex.storeAccessToken(token: String?, external: Boolean = false) {
  *
  * @return true if a new, different token was stored.
  */
-internal suspend fun Aedex.refreshAccessToken(): Boolean {
+private suspend fun Aedex.refreshAccessToken(): Boolean {
     if (getPreferences().getBoolean(PREF_EXTERNAL_ACCOUNT, false)) return false
     val token = runCatching {
         client.get("$baseUrl/$SESSION_PATH", headers, Fetch.XHR).parseAs<AedexSessionDto>().token()
@@ -206,4 +221,38 @@ internal suspend fun Aedex.refreshAccessToken(): Boolean {
     if (token == null || token == storedAccessToken()) return false
     storeAccessToken(token)
     return true
+}
+
+internal suspend fun Aedex.refreshAccountSession(force: Boolean = false): Boolean = accountRefreshLock.withLock {
+    val preferences = getPreferences()
+    val now = Clock.System.now().toEpochMilliseconds()
+    val interval = if (force) 1.minutes else 12.hours
+    val current = synchronized(preferences) {
+        val imported = preferences.getStringSet(PREF_SESSION_COOKIES, null)?.toSet()
+        if (imported != null) {
+            val checked = preferences.getLong(PREF_SESSION_CHECKED, 0L)
+            if (now - checked in 0 until interval.inWholeMilliseconds) return@withLock false
+            preferences.edit().putLong(PREF_SESSION_CHECKED, now).apply()
+        }
+        imported
+    } ?: return@withLock force && refreshAccessToken()
+    val url = "$baseUrl/$SESSION_PATH".toHttpUrl()
+    val updated = try {
+        client.get(url, headers, Fetch.XHR, cacheControl = CacheControl.FORCE_NETWORK, ensureSuccess = false).use { response ->
+            if (!response.isSuccessful || response.request.url != url) return@withLock false
+            val cookies = Cookie.parseAll(url, response.headers).filter {
+                isSessionCookie(it.name) && it.domain == url.host && it.secure && it.path == "/" && it.expiresAt > now
+            }
+            parseSessionCookies(cookies.joinToString("; ") { "${it.name}=${it.value}" })
+                .map { (name, value) -> "$name=$value" }.toSet()
+        }
+    } catch (_: IOException) {
+        return@withLock false
+    }
+    if (updated.isEmpty() || updated == current) return@withLock false
+    synchronized(preferences) {
+        if (preferences.getStringSet(PREF_SESSION_COOKIES, null) != current) return@withLock false
+        preferences.edit().putStringSet(PREF_SESSION_COOKIES, updated).apply()
+    }
+    true
 }
