@@ -34,8 +34,11 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.CacheControl
+import okhttp3.Cookie
+import okhttp3.CookieJar
 import okhttp3.FormBody
 import okhttp3.Headers
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
@@ -106,6 +109,43 @@ abstract class Aedex :
             .build()
     }
 
+    private val verifiedCatalogClient by lazy {
+        catalogClient.newBuilder().cookieJar(object : CookieJar {
+            override fun loadForRequest(url: HttpUrl): List<Cookie> {
+                if (!url.isSecureHost(baseUrl.toHttpUrl().host)) return emptyList()
+                return network.client.cookieJar.loadForRequest(url).filter { it.name == "cf_clearance" }
+            }
+
+            override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+                if (url.isSecureHost(baseUrl.toHttpUrl().host)) {
+                    network.client.cookieJar.saveFromResponse(url, cookies.filter { it.name == "cf_clearance" })
+                }
+            }
+        }).build()
+    }
+
+    private suspend fun catalogDocument(url: HttpUrl): Document {
+        val catalogHeaders = Headers.Builder()
+            .set("User-Agent", CATALOG_USER_AGENT)
+            .set("Accept", "text/html")
+            .build()
+        val response = catalogClient.get(url, catalogHeaders, CacheControl.FORCE_NETWORK, ensureSuccess = false)
+        if (response.header("cf-mitigated") != "challenge") {
+            return response.use {
+                if (!it.isSuccessful) throw IOException("HTTP error ${it.code}")
+                it.asJsoup()
+            }
+        }
+        response.close()
+        if (verifiedCatalogClient.cookieJar.loadForRequest(url).isEmpty()) throw IOException(CLOUDFLARE_MESSAGE)
+        val browserHeaders = headers.newBuilder().set("Accept", "text/html").build()
+        return verifiedCatalogClient.get(url, browserHeaders, CacheControl.FORCE_NETWORK, ensureSuccess = false).use {
+            if (it.header("cf-mitigated") == "challenge") throw IOException(CLOUDFLARE_MESSAGE)
+            if (!it.isSuccessful) throw IOException("HTTP error ${it.code}")
+            it.asJsoup()
+        }
+    }
+
     override suspend fun fetchMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
@@ -113,12 +153,8 @@ abstract class Aedex :
         fetchChapters: Boolean,
     ): SMangaUpdate {
         // The backend and WebView can return decoys even when the desktop series page has the full list.
-        val catalogHeaders = Headers.Builder()
-            .set("User-Agent", CATALOG_USER_AGENT)
-            .set("Accept", "text/html")
-            .build()
         val url = getMangaUrl(manga).toHttpUrl()
-        val document = catalogClient.get(url, catalogHeaders, CacheControl.FORCE_NETWORK).asJsoup()
+        val document = catalogDocument(url)
         val series = document.seriesData(manga.url) ?: throw IOException("Aedex no devolvió los datos de la obra.")
         val info = series.info
         val dto = info.parseAs<MangaDto>()
@@ -291,6 +327,7 @@ abstract class Aedex :
         .build()
 
     companion object {
+        private const val CLOUDFLARE_MESSAGE = "Cloudflare bloqueó Aedex. Abre en WebView, completa la verificación y vuelve a actualizar."
         private const val CATALOG_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
         // Aedex sends 2,000 placeholder chapters counting down from 9,999,999.
