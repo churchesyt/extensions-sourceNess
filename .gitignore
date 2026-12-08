@@ -12,3 +12,5 @@ gen
 generated-src/
 .kotlin
 *.jks
+/compiler/bin/
+/gradle/build-logic/bin/
