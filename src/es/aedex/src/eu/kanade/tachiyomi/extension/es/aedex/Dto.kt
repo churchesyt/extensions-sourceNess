@@ -14,6 +14,9 @@ import kotlinx.serialization.json.JsonObject
 import org.jsoup.nodes.Document
 import kotlin.io.encoding.Base64
 
+@Serializable
+internal class SeriesIdentityDto(val uuid: String)
+
 internal fun Document.seriesData(slug: String): SeriesDto? {
     // Next.js can send a text record's length and contents in separate script tags.
     val flight = buildString {

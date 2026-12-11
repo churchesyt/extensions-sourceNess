@@ -23,6 +23,7 @@ import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.applicationContext
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.attrOrNull
+import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.getStringOrNull
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonRequestBody
@@ -95,7 +96,35 @@ abstract class Aedex :
         .addInterceptor(ImageInterceptor(::renewSession))
         .addInterceptor(safeRequests({ baseUrl.toHttpUrl().host }, reader = true))
 
-    override fun getChapterUrl(chapter: SChapter) = "$baseUrl/$mangaPath/${chapter.url}"
+    private val seriesPreferences by getPreferencesLazy()
+
+    private fun storedSeriesUuid(key: String) = key.takeIf(SERIES_UUID::matches)
+        ?: seriesPreferences.getString("series_uuid_$key", null)
+
+    private fun rememberSeriesUuid(key: String, uuid: String) {
+        seriesPreferences.edit().putString("series_uuid_$key", uuid).apply()
+    }
+
+    private suspend fun resolveSeriesUuid(key: String): String {
+        storedSeriesUuid(key)?.let { return it }
+        val uuid = client.get("$apiUrl/mangas/$key", apiHeaders, Fetch.XHR).parseAs<SeriesIdentityDto>().uuid
+        if (!SERIES_UUID.matches(uuid)) throw IOException("Aedex no devolvió un identificador de obra válido.")
+        rememberSeriesUuid(key, uuid)
+        return uuid
+    }
+
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        val manga = super.getMangaByUrl(url) ?: return null
+        url.pathSegments.getOrNull(1)?.takeIf(SERIES_UUID::matches)?.let { rememberSeriesUuid(manga.url, it) }
+        return manga
+    }
+
+    override fun getMangaUrl(manga: SManga) = "$baseUrl/$mangaPath/${storedSeriesUuid(manga.url) ?: manga.url}"
+
+    override fun getChapterUrl(chapter: SChapter): String {
+        val key = chapter.url.substringBeforeLast('/')
+        return "$baseUrl/$mangaPath/${storedSeriesUuid(key) ?: key}/${chapter.url.substringAfterLast('/')}"
+    }
 
     // fecha_publicacion has no offset; the site shows date_created
     override fun chapterDate(chapter: ChapterDto) = Instant.tryParse(chapter.dateCreated)
@@ -153,9 +182,10 @@ abstract class Aedex :
         fetchChapters: Boolean,
     ): SMangaUpdate {
         // The backend and WebView can return decoys even when the desktop series page has the full list.
-        val url = getMangaUrl(manga).toHttpUrl()
+        val uuid = resolveSeriesUuid(manga.url)
+        val url = "$baseUrl/$mangaPath/$uuid".toHttpUrl()
         val document = catalogDocument(url)
-        val series = document.seriesData(manga.url) ?: throw IOException("Aedex no devolvió los datos de la obra.")
+        val series = document.seriesData(uuid) ?: throw IOException("Aedex no devolvió los datos de la obra.")
         val info = series.info
         val dto = info.parseAs<MangaDto>()
         val details = dto.toSManga(manga.url, baseUrl).apply {
@@ -206,7 +236,7 @@ abstract class Aedex :
     private class OutdatedReaderException : IOException("The site's reader changed, try again")
 
     private suspend fun requestFreeReader(chapter: SChapter, fetch: Fetch, freeReader: FreeReader): FreeReaderDto {
-        val slug = chapter.url.substringBeforeLast('/')
+        val slug = resolveSeriesUuid(chapter.url.substringBeforeLast('/'))
         // The site sends the number as parseFloat does
         val number = chapter.url.substringAfterLast('/').let { it.toDoubleOrNull()?.toString()?.removeSuffix(".0") ?: it }
         val body = FreeReaderRequest(slug, number, "gratis").toJsonRequestBody()
@@ -263,6 +293,7 @@ abstract class Aedex :
     }
 
     private suspend fun openReader(chapter: SChapter): Document {
+        resolveSeriesUuid(chapter.url.substringBeforeLast('/'))
         refreshAccountSession()
         val fetch = Fetch.XHR.from("${getChapterUrl(chapter)}?modo=gratis")
         val freeReader = FreeReader()
@@ -327,6 +358,7 @@ abstract class Aedex :
         .build()
 
     companion object {
+        private val SERIES_UUID = Regex("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
         private const val CLOUDFLARE_MESSAGE = "Cloudflare bloqueó Aedex. Abre en WebView, completa la verificación y vuelve a actualizar."
         private const val CATALOG_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
