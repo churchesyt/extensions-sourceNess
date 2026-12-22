@@ -18259,6 +18259,23 @@
     ]
   },
   {
+    "name": "Tachiyomi: OpenHentai",
+    "pkg": "eu.kanade.tachiyomi.extension.es.openhentai",
+    "apk": "tachiyomi-es.openhentai-v1.6.1.apk",
+    "lang": "es",
+    "code": 106001,
+    "version": "1.6.1",
+    "nsfw": 1,
+    "sources": [
+      {
+        "name": "OpenHentai",
+        "lang": "es",
+        "id": "1570541183242000259",
+        "baseUrl": "https://openhentai.org"
+      }
+    ]
+  },
+  {
     "name": "Tachiyomi: Plot Twist No Fansub(Ness)",
     "pkg": "eu.kanade.tachiyomi.extension.es.plottwistnofansub",
     "apk": "tachiyomi-es.plottwistnofansub-v1.4.9.apk",
