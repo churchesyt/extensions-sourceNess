@@ -99,24 +99,37 @@ abstract class Aedex :
     private val seriesPreferences by getPreferencesLazy()
 
     private fun storedSeriesUuid(key: String) = key.takeIf(SERIES_UUID::matches)
-        ?: seriesPreferences.getString("series_uuid_$key", null)
+        ?: seriesPreferences.getString("$SERIES_UUID_PREFIX$key", null)
 
     private fun rememberSeriesUuid(key: String, uuid: String) {
-        seriesPreferences.edit().putString("series_uuid_$key", uuid).apply()
+        seriesPreferences.edit().putString("$SERIES_UUID_PREFIX$key", uuid).apply()
     }
 
     private suspend fun resolveSeriesUuid(key: String): String {
         storedSeriesUuid(key)?.let { return it }
         val uuid = client.get("$apiUrl/mangas/$key", apiHeaders, Fetch.XHR).parseAs<SeriesIdentityDto>().uuid
+        if (uuid == "merry-christmas") {
+            throw IOException("La API de Aedex devolvió una obra señuelo. Busca la obra con su enlace actual de Aedex.")
+        }
         if (!SERIES_UUID.matches(uuid)) throw IOException("Aedex no devolvió un identificador de obra válido.")
         rememberSeriesUuid(key, uuid)
         return uuid
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
-        val manga = super.getMangaByUrl(url) ?: return null
-        url.pathSegments.getOrNull(1)?.takeIf(SERIES_UUID::matches)?.let { rememberSeriesUuid(manga.url, it) }
-        return manga
+        if (!url.isSecureHost(baseUrl.toHttpUrl().host) || url.pathSegments.firstOrNull() != mangaPath) return null
+        val requestedKey = url.pathSegments.getOrNull(1)?.takeIf { it.isNotBlank() } ?: return null
+        val uuid = resolveSeriesUuid(requestedKey)
+        val key = if (requestedKey == uuid) {
+            seriesPreferences.all.entries.firstOrNull { (name, value) ->
+                name.startsWith(SERIES_UUID_PREFIX) && value == uuid
+            }?.key?.removePrefix(SERIES_UUID_PREFIX) ?: uuid
+        } else {
+            requestedKey
+        }
+        val seriesUrl = "$baseUrl/$mangaPath/$uuid".toHttpUrl()
+        val series = catalogDocument(seriesUrl).seriesData(uuid) ?: return null
+        return seriesDetails(series, series.info.parseAs<MangaDto>(), key, seriesUrl).apply { initialized = true }
     }
 
     override fun getMangaUrl(manga: SManga) = "$baseUrl/$mangaPath/${storedSeriesUuid(manga.url) ?: manga.url}"
@@ -186,13 +199,8 @@ abstract class Aedex :
         val url = "$baseUrl/$mangaPath/$uuid".toHttpUrl()
         val document = catalogDocument(url)
         val series = document.seriesData(uuid) ?: throw IOException("Aedex no devolvió los datos de la obra.")
-        val info = series.info
-        val dto = info.parseAs<MangaDto>()
-        val details = dto.toSManga(manga.url, baseUrl).apply {
-            info.getStringOrNull("portada_url")?.takeIf { it.startsWith("/assets/") }?.let {
-                thumbnail_url = url.resolve(it)?.toString()
-            }
-        }
+        val dto = series.info.parseAs<MangaDto>()
+        val details = seriesDetails(series, dto, manga.url, url)
         val published = series.chapters(dto)
             .filter { it.estado == null || it.estado == "publicado" }
             .sortedWith(compareByDescending<ChapterDto> { it.temporada }.thenByDescending { it.numero })
@@ -200,6 +208,12 @@ abstract class Aedex :
         val valid = published.filterNot(::isDecoyChapter)
         if (published.isNotEmpty() && valid.isEmpty()) throw IOException(DECOY_CHAPTER_MESSAGE)
         return SMangaUpdate(details, valid)
+    }
+
+    private fun seriesDetails(series: SeriesDto, manga: MangaDto, key: String, url: HttpUrl) = manga.toSManga(key, baseUrl).apply {
+        series.info.getStringOrNull("portada_url")?.takeIf { it.startsWith("/assets/") }?.let {
+            thumbnail_url = url.resolve(it)?.toString()
+        }
     }
 
     private fun isDecoyChapter(chapter: SChapter): Boolean {
@@ -358,6 +372,7 @@ abstract class Aedex :
         .build()
 
     companion object {
+        private const val SERIES_UUID_PREFIX = "series_uuid_"
         private val SERIES_UUID = Regex("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
         private const val CLOUDFLARE_MESSAGE = "Cloudflare bloqueó Aedex. Abre en WebView, completa la verificación y vuelve a actualizar."
         private const val CATALOG_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
