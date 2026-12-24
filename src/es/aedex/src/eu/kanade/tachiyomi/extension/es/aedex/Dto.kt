@@ -32,12 +32,15 @@ internal fun Document.seriesData(slug: String): SeriesDto? = flightData().extrac
     info.getStringOrNull("slug") == slug
 }
 
-internal fun Document.publicCatalog(): List<JsonObject>? = flightData().extractNextJsRsc<PublicCatalogDto> { element ->
+internal fun Document.publicCatalog(): PublicCatalogDto? = flightData().extractNextJsRsc<PublicCatalogDto> { element ->
     element is JsonObject && element["allComics"] is JsonArray && element["initialPagination"] is JsonObject
-}?.allComics
+}
 
 @Serializable
-private class PublicCatalogDto(val allComics: List<JsonObject>)
+internal class PublicCatalogDto(val allComics: List<JsonObject>, val initialPagination: CatalogPaginationDto)
+
+@Serializable
+internal class CatalogPaginationDto(val page: Int, val totalPages: Int)
 
 @Serializable
 class SeriesDto(
