@@ -17,19 +17,27 @@ import kotlin.io.encoding.Base64
 @Serializable
 internal class SeriesIdentityDto(val uuid: String)
 
-internal fun Document.seriesData(slug: String): SeriesDto? {
+private fun Document.flightData(): String {
     // Next.js can send a text record's length and contents in separate script tags.
-    val flight = buildString {
+    return buildString {
         for (script in select("script:not([src])")) {
             val payload = script.data().substringAfter("self.__next_f.push(", "").substringBeforeLast(')')
             if (payload.startsWith("[1,")) append(payload.parseAs<JsonArray>()[1].stringOrNull.orEmpty())
         }
     }
-    return flight.extractNextJsRsc<SeriesDto> { element ->
-        val info = (element as? JsonObject)?.get("info") as? JsonObject ?: return@extractNextJsRsc false
-        info.getStringOrNull("slug") == slug
-    }
 }
+
+internal fun Document.seriesData(slug: String): SeriesDto? = flightData().extractNextJsRsc<SeriesDto> { element ->
+    val info = (element as? JsonObject)?.get("info") as? JsonObject ?: return@extractNextJsRsc false
+    info.getStringOrNull("slug") == slug
+}
+
+internal fun Document.publicCatalog(): List<JsonObject>? = flightData().extractNextJsRsc<PublicCatalogDto> { element ->
+    element is JsonObject && element["allComics"] is JsonArray && element["initialPagination"] is JsonObject
+}?.allComics
+
+@Serializable
+private class PublicCatalogDto(val allComics: List<JsonObject>)
 
 @Serializable
 class SeriesDto(

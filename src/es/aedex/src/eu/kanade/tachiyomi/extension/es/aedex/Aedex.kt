@@ -9,6 +9,8 @@ import eu.kanade.tachiyomi.multisrc.catharsis.MangaDto
 import eu.kanade.tachiyomi.multisrc.catharsis.ReaderPassDto
 import eu.kanade.tachiyomi.multisrc.catharsis.ReaderPassRequest
 import eu.kanade.tachiyomi.source.ConfigurableSource
+import eu.kanade.tachiyomi.source.model.FilterList
+import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
@@ -34,6 +36,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonObject
 import okhttp3.CacheControl
 import okhttp3.Cookie
 import okhttp3.CookieJar
@@ -105,6 +108,33 @@ abstract class Aedex :
         seriesPreferences.edit().putString("$SERIES_UUID_PREFIX$key", uuid).apply()
     }
 
+    private fun storedSeriesKey(uuid: String) = seriesPreferences.all.entries.firstOrNull { (name, value) ->
+        name.startsWith(SERIES_UUID_PREFIX) && value == uuid
+    }?.key?.removePrefix(SERIES_UUID_PREFIX) ?: uuid
+
+    override suspend fun getPopularManga(page: Int) = replaceDecoy(super.getPopularManga(page), page)
+
+    override suspend fun getLatestUpdates(page: Int) = replaceDecoy(super.getLatestUpdates(page), page)
+
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList) = replaceDecoy(super.getSearchMangaList(page, query, filters), page, query)
+
+    private suspend fun replaceDecoy(result: MangasPage, page: Int, query: String = ""): MangasPage {
+        if (result.mangas.singleOrNull()?.url != "merry-christmas") return result
+        if (page != 1) return MangasPage(emptyList(), false)
+        // Only the first library page is server-rendered. Pagination uses the same backend.
+        val url = "$baseUrl/comics".toHttpUrl()
+        val rows = catalogDocument(url).publicCatalog() ?: throw IOException("Aedex no devolvió el catálogo público.")
+        val mangas = rows.mapNotNull { info ->
+            val manga = info.parseAs<MangaDto>()
+            if (!SERIES_UUID.matches(manga.slug)) return@mapNotNull null
+            seriesDetails(info, manga, storedSeriesKey(manga.slug), url)
+        }.filter { it.title.contains(query.trim(), ignoreCase = true) }
+        if (mangas.isEmpty() && query.isNotBlank()) {
+            throw IOException("La búsqueda completa de Aedex no está disponible. Pega el enlace actual de la obra.")
+        }
+        return MangasPage(mangas, false)
+    }
+
     private suspend fun resolveSeriesUuid(key: String): String {
         storedSeriesUuid(key)?.let { return it }
         val uuid = client.get("$apiUrl/mangas/$key", apiHeaders, Fetch.XHR).parseAs<SeriesIdentityDto>().uuid
@@ -121,15 +151,13 @@ abstract class Aedex :
         val requestedKey = url.pathSegments.getOrNull(1)?.takeIf { it.isNotBlank() } ?: return null
         val uuid = resolveSeriesUuid(requestedKey)
         val key = if (requestedKey == uuid) {
-            seriesPreferences.all.entries.firstOrNull { (name, value) ->
-                name.startsWith(SERIES_UUID_PREFIX) && value == uuid
-            }?.key?.removePrefix(SERIES_UUID_PREFIX) ?: uuid
+            storedSeriesKey(uuid)
         } else {
             requestedKey
         }
         val seriesUrl = "$baseUrl/$mangaPath/$uuid".toHttpUrl()
         val series = catalogDocument(seriesUrl).seriesData(uuid) ?: return null
-        return seriesDetails(series, series.info.parseAs<MangaDto>(), key, seriesUrl).apply { initialized = true }
+        return seriesDetails(series.info, series.info.parseAs<MangaDto>(), key, seriesUrl).apply { initialized = true }
     }
 
     override fun getMangaUrl(manga: SManga) = "$baseUrl/$mangaPath/${storedSeriesUuid(manga.url) ?: manga.url}"
@@ -200,7 +228,7 @@ abstract class Aedex :
         val document = catalogDocument(url)
         val series = document.seriesData(uuid) ?: throw IOException("Aedex no devolvió los datos de la obra.")
         val dto = series.info.parseAs<MangaDto>()
-        val details = seriesDetails(series, dto, manga.url, url)
+        val details = seriesDetails(series.info, dto, manga.url, url)
         val published = series.chapters(dto)
             .filter { it.estado == null || it.estado == "publicado" }
             .sortedWith(compareByDescending<ChapterDto> { it.temporada }.thenByDescending { it.numero })
@@ -210,8 +238,8 @@ abstract class Aedex :
         return SMangaUpdate(details, valid)
     }
 
-    private fun seriesDetails(series: SeriesDto, manga: MangaDto, key: String, url: HttpUrl) = manga.toSManga(key, baseUrl).apply {
-        series.info.getStringOrNull("portada_url")?.takeIf { it.startsWith("/assets/") }?.let {
+    private fun seriesDetails(info: JsonObject, manga: MangaDto, key: String, url: HttpUrl) = manga.toSManga(key, baseUrl).apply {
+        info.getStringOrNull("portada_url")?.takeIf { it.startsWith("/assets/") }?.let {
             thumbnail_url = url.resolve(it)?.toString()
         }
     }
