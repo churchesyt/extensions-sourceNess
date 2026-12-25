@@ -18566,10 +18566,10 @@
   {
     "name": "Tachiyomi: Aedex",
     "pkg": "eu.kanade.tachiyomi.extension.es.templescanesp",
-    "apk": "tachiyomi-es.templescanesp-v1.6.100.apk",
+    "apk": "tachiyomi-es.templescanesp-v1.6.103.apk",
     "lang": "es",
-    "code": 106100,
-    "version": "1.6.100",
+    "code": 106103,
+    "version": "1.6.103",
     "nsfw": 1,
     "sources": [
       {
