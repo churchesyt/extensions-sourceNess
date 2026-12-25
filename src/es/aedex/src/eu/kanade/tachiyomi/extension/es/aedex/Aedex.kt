@@ -293,6 +293,16 @@ abstract class Aedex :
             ensureSuccess = false,
         ).use { response ->
             if (response.code == 409) throw OutdatedReaderException()
+            if (response.code == 401) {
+                val code = runCatching { response.apiError()?.code }.getOrNull()
+                val detail = code?.takeIf { READER_ERROR_CODE.matches(it) }?.let { " · $it" }.orEmpty()
+                val message = if (code == "LOGIN_REQUIRED" || code == "SESSION_EXPIRED") {
+                    loginRequiredMessage()
+                } else {
+                    "Aedex rechazó el pase de lectura (HTTP 401$detail)."
+                }
+                throw ReaderPassUnauthorizedException(message)
+            }
             if (!response.isSuccessful) throw response.siteError(response.apiError()?.code)
         }
         return storedReaderPass() ?: throw IOException("The site didn't hand out a reader pass")
@@ -300,6 +310,7 @@ abstract class Aedex :
 
     // 409: the site rotated its reader keys, the chapter page has the new ones
     private class OutdatedReaderException : IOException("The site's reader changed, try again")
+    private class ReaderPassUnauthorizedException(message: String) : IOException(message)
 
     private suspend fun requestFreeReader(chapter: SChapter, fetch: Fetch, freeReader: FreeReader): FreeReaderDto {
         val slug = resolveSeriesUuid(chapter.url.substringBeforeLast('/'))
@@ -326,17 +337,23 @@ abstract class Aedex :
                         response.code == 409 && retry -> signer = null
                         else -> {
                             val code = response.apiError()?.code
+                            val loginRequired = code == "LOGIN_REQUIRED"
                             when {
                                 // The pass is gone, or was given to another IP: solve a new one
                                 response.code == 403 && code == "READER_PASS_REQUIRED" && retry -> renewPass = true
                                 // The token may have expired: the session cookie can mint a fresh one
-                                code == "LOGIN_REQUIRED" && retry && !refreshedToken && refreshAccountSession(force = true) -> refreshedToken = true
-                                code == "LOGIN_REQUIRED" -> throw IOException(loginRequiredMessage())
+                                (loginRequired || response.code == 401) && retry && !refreshedToken && refreshAccountSession(force = true) -> refreshedToken = true
+                                loginRequired -> throw IOException(loginRequiredMessage())
+                                response.code == 401 -> throw IOException("Aedex rechazó la solicitud del capítulo (HTTP 401).")
                                 else -> throw response.siteError(code)
                             }
                         }
                     }
                 }
+            } catch (error: ReaderPassUnauthorizedException) {
+                if (!retry || refreshedToken || !refreshAccountSession(force = true)) throw error
+                refreshedToken = true
+                renewPass = true
             } catch (_: OutdatedReaderException) {
                 if (!retry) throw OutdatedReaderException()
                 signer = null
@@ -374,7 +391,12 @@ abstract class Aedex :
             destination,
             Fetch.DOCUMENT.from(getChapterUrl(chapter)),
             FormBody.Builder().add("data", ready.redirectData!!).build(),
-        ).asJsoup()
+            ensureSuccess = false,
+        ).use { response ->
+            if (response.code == 401) throw IOException("El servidor rechazó la apertura del lector de Aedex (HTTP 401).")
+            if (!response.isSuccessful) throw response.siteError(response.apiError()?.code)
+            response.asJsoup()
+        }
     }
 
     private val socketClient by lazy { OkHttpClient.Builder().followRedirects(false).build() }
@@ -424,6 +446,7 @@ abstract class Aedex :
         .build()
 
     companion object {
+        private val READER_ERROR_CODE = Regex("[A-Z0-9_]{1,64}")
         private const val SERIES_UUID_PREFIX = "series_uuid_"
         private val SERIES_UUID = Regex("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
         private const val CLOUDFLARE_MESSAGE = "Cloudflare bloqueó Aedex. Abre en WebView, completa la verificación y vuelve a actualizar."

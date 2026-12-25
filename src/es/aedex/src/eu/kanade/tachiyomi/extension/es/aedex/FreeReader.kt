@@ -76,7 +76,10 @@ class FreeReader {
                     }
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        if (continuation.isActive) continuation.resumeWithException(t)
+                        if (continuation.isActive) {
+                            val error = if (response?.code == 401) IOException("El servidor rechazó la conexión al lector de Aedex (HTTP 401).", t) else t
+                            continuation.resumeWithException(error)
+                        }
                     }
 
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {

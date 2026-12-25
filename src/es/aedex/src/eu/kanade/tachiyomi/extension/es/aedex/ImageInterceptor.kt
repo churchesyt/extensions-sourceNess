@@ -117,6 +117,7 @@ class ImageInterceptor(
                     .build(),
             ).use { response ->
                 if (response.code == 409) throw OutdatedVisitException()
+                if (response.code == 401) throw IOException("Aedex rechazó la renovación del lector (HTTP 401).")
                 if (!response.isSuccessful) throw IOException("HTTP error ${response.code}")
                 response.parseAs<LiveTokenDto>()
             }
